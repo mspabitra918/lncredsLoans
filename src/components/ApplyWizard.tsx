@@ -2,105 +2,340 @@
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { formatUSD, monthlyPayment, site } from "@/lib/site";
 import { ArrowRight, Bank, Check, Lock, Shield, User } from "./Icons";
+import {
+  ACCOUNT_AGES,
+  ACCOUNT_TYPES,
+  BALANCE_BANDS,
+  EMPLOYED_STATUSES,
+  EMPLOYMENT_STATUSES,
+  HOUSING_STATUSES,
+  INCOME_SOURCES,
+  LOAN_PURPOSES,
+  LOAN_TERMS,
+  MONTHS,
+  PAY_FREQUENCIES,
+  US_STATES,
+  labelOf,
+  type Option,
+} from "./apply/options";
+import {
+  AMOUNT_STEP,
+  MAX_AMOUNT,
+  MIN_AMOUNT,
+  emptyApplication,
+  type ApplicationFormData,
+  type FieldOf,
+  type Section,
+} from "./apply/types";
+import { SECTIONS, localToday, validateApplication, validateSection, type Errors } from "./apply/validation";
 
-const field =
-  "w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-ink-900 outline-none transition placeholder:text-slate-400 focus:border-brand-500 focus:ring-4 focus:ring-brand-100";
+/* ---------- helpers ---------- */
 
-const purposes = [
-  "Auto repair",
-  "Emergency",
-  "Medical",
-  "Major purchase",
-  "Rent / bills",
-  "Debt consolidation",
-  "Other",
-];
-const stepLabels = ["Loan", "About you", "Income", "Review"];
+const inputCls =
+  "w-full rounded-xl border bg-white px-4 py-3 text-ink-900 outline-none transition placeholder:text-slate-400 focus:ring-4";
+const okCls = "border-slate-200 focus:border-brand-500 focus:ring-brand-100";
+const badCls = "border-red-400 focus:border-red-500 focus:ring-red-100";
 
-function Field({
-  label,
-  children,
-  className = "",
-}: {
-  label: string;
-  children: ReactNode;
-  className?: string;
-}) {
-  return (
-    <label className={`block ${className}`}>
-      <span className="mb-1.5 block text-sm font-medium text-slate-700">
-        {label}
-      </span>
-      {children}
-    </label>
-  );
+const STEP_LABELS: Record<Section, string> = {
+  loan: "Loan",
+  personal: "About you",
+  employment: "Income",
+  banking: "Banking",
+  consent: "Review",
+};
+
+const digits = (v: string, max: number) => v.replace(/\D/g, "").slice(0, max);
+const numOrNaN = (v: string) => (v.trim() === "" ? NaN : Number(v));
+const numValue = (n: number) => (Number.isFinite(n) ? String(n) : "");
+
+function formatPhone(d: string) {
+  if (d.length <= 3) return d;
+  if (d.length <= 6) return `(${d.slice(0, 3)}) ${d.slice(3)}`;
+  return `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}`;
+}
+
+function formatSsn(d: string) {
+  if (d.length <= 3) return d;
+  if (d.length <= 5) return `${d.slice(0, 3)}-${d.slice(3)}`;
+  return `${d.slice(0, 3)}-${d.slice(3, 5)}-${d.slice(5)}`;
 }
 
 function clampAmount(v: string | null) {
   const n = Number(v);
-  if (!Number.isFinite(n) || n <= 0) return 5000;
-  return Math.min(
-    site.maxAmount,
-    Math.max(site.minAmount, Math.round(n / 500) * 500),
+  if (v === null || !Number.isFinite(n) || n <= 0) return 10000;
+  return Math.min(MAX_AMOUNT, Math.max(MIN_AMOUNT, Math.round(n / AMOUNT_STEP) * AMOUNT_STEP));
+}
+
+function initialTerm(v: string | null) {
+  const t = Number(v);
+  return LOAN_TERMS.some((o) => o.value === t) ? t : 36;
+}
+
+/* ---------- field components ---------- */
+
+function Field({
+  label,
+  error,
+  hint,
+  className = "",
+  children,
+}: {
+  label: string;
+  error?: string;
+  hint?: string;
+  className?: string;
+  children: (id: string, describedBy: string | undefined, invalid: boolean) => ReactNode;
+}) {
+  const id = useId();
+  const msgId = `${id}-msg`;
+  return (
+    <div className={className}>
+      <label htmlFor={id} className="mb-1.5 block text-sm font-medium text-slate-700">
+        {label}
+      </label>
+      {children(id, error || hint ? msgId : undefined, !!error)}
+      {error ? (
+        <p id={msgId} className="mt-1.5 text-sm text-red-600">
+          {error}
+        </p>
+      ) : hint ? (
+        <p id={msgId} className="mt-1.5 text-xs text-slate-500">
+          {hint}
+        </p>
+      ) : null}
+    </div>
   );
 }
 
+function TextInput({
+  label,
+  value,
+  onChange,
+  error,
+  hint,
+  className,
+  ...rest
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  error?: string;
+  hint?: string;
+  className?: string;
+} & Omit<React.InputHTMLAttributes<HTMLInputElement>, "value" | "onChange" | "className">) {
+  return (
+    <Field label={label} error={error} hint={hint} className={className}>
+      {(id, describedBy, invalid) => (
+        <input
+          id={id}
+          aria-describedby={describedBy}
+          aria-invalid={invalid}
+          className={`${inputCls} ${invalid ? badCls : okCls}`}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          {...rest}
+        />
+      )}
+    </Field>
+  );
+}
+
+function SelectInput<V extends string | number>({
+  label,
+  value,
+  options,
+  onChange,
+  error,
+  className,
+  placeholder = "Select…",
+}: {
+  label: string;
+  value: V | "";
+  options: Option<V>[];
+  onChange: (v: V) => void;
+  error?: string;
+  className?: string;
+  placeholder?: string;
+}) {
+  return (
+    <Field label={label} error={error} className={className}>
+      {(id, describedBy, invalid) => (
+        <select
+          id={id}
+          aria-describedby={describedBy}
+          aria-invalid={invalid}
+          className={`${inputCls} ${invalid ? badCls : okCls}`}
+          value={String(value)}
+          onChange={(e) => {
+            const opt = options.find((o) => String(o.value) === e.target.value);
+            if (opt) onChange(opt.value);
+          }}
+        >
+          <option value="" disabled>
+            {placeholder}
+          </option>
+          {options.map((o) => (
+            <option key={String(o.value)} value={String(o.value)}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+      )}
+    </Field>
+  );
+}
+
+function ConsentBox({
+  checked,
+  onChange,
+  error,
+  children,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  error?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div>
+      <label className="flex items-start gap-3 text-sm text-slate-600">
+        <input
+          type="checkbox"
+          className="mt-1 h-4 w-4 shrink-0 accent-brand-500"
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+          aria-invalid={!!error}
+        />
+        <span>{children}</span>
+      </label>
+      {error && <p className="ml-7 mt-1 text-sm text-red-600">{error}</p>}
+    </div>
+  );
+}
+
+function StepHeading({ title, sub }: { title: string; sub: string }) {
+  return (
+    <div>
+      <h2 className="font-display text-2xl font-bold text-ink-900">{title}</h2>
+      <p className="mt-1 text-slate-500">{sub}</p>
+    </div>
+  );
+}
+
+/* ---------- wizard ---------- */
+
+type SubmitResult = { applicationId?: string };
+
 export default function ApplyWizard() {
   const params = useSearchParams();
-  const [step, setStep] = useState(0);
-  const [submitted, setSubmitted] = useState(false);
-  const [amount, setAmount] = useState(() => clampAmount(params.get("amount")));
-  const [term, setTerm] = useState(() => {
-    const t = Number(params.get("term"));
-    return site.terms.includes(t) ? t : 36;
-  });
-  const [purpose, setPurpose] = useState(purposes[0]);
-  const [data, setData] = useState<Record<string, string>>({});
+  const [form, setForm] = useState<ApplicationFormData>(() =>
+    emptyApplication(clampAmount(params.get("amount")), initialTerm(params.get("term"))),
+  );
+  const [stepIdx, setStepIdx] = useState(0);
+  const [errors, setErrors] = useState<Partial<Record<Section, Errors>>>({});
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState("");
+  const [result, setResult] = useState<SubmitResult | null>(null);
 
-  const set = (k: string) => (e: { target: { value: string } }) =>
-    setData((d) => ({ ...d, [k]: e.target.value }));
-  const estimate = monthlyPayment(amount, site.minApr, term);
-  const fill =
-    ((amount - site.minAmount) / (site.maxAmount - site.minAmount)) * 100;
+  const section = SECTIONS[stepIdx];
+  const isLast = stepIdx === SECTIONS.length - 1;
 
-  function next(e: FormEvent<HTMLFormElement>) {
+  function update<S extends Section, F extends FieldOf<S>>(s: S, f: F, value: ApplicationFormData[S][F]) {
+    setForm((prev) => ({ ...prev, [s]: { ...prev[s], [f]: value } }));
+    // Clear the error for this field once the user edits it.
+    setErrors((prev) => {
+      const sec = prev[s];
+      const key = f.startsWith("dob") ? "dob" : f;
+      if (!sec?.[key]) return prev;
+      const { [key]: _removed, ...rest } = sec;
+      void _removed;
+      return { ...prev, [s]: rest };
+    });
+  }
+
+  const err = (s: Section, f: string) => errors[s]?.[f];
+  const { loan, personal: p, employment: em, banking: b, consent: c } = form;
+  const hasEmployer = EMPLOYED_STATUSES.includes(em.employmentStatus);
+
+  const estimate = monthlyPayment(loan.amount, site.minApr, loan.loanTerm);
+  const fill = ((loan.amount - MIN_AMOUNT) / (MAX_AMOUNT - MIN_AMOUNT)) * 100;
+
+  function goTo(i: number) {
+    setStepIdx(i);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  async function onSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (step < stepLabels.length - 1) {
-      setStep(step + 1);
-      window.scrollTo({ top: 0, behavior: "smooth" });
-    } else {
-      // TODO: POST application to your backend here.
-      setSubmitted(true);
+    setSubmitError("");
+
+    const stepErrors = validateSection(section, form);
+    if (Object.keys(stepErrors).length) {
+      setErrors((prev) => ({ ...prev, [section]: stepErrors }));
+      return;
+    }
+    setErrors((prev) => ({ ...prev, [section]: {} }));
+
+    if (!isLast) return goTo(stepIdx + 1);
+
+    // Final check across every step, jumping back to the first one with problems.
+    const all = validateApplication(form);
+    const firstBad = SECTIONS.findIndex((s) => all[s]);
+    if (firstBad !== -1) {
+      setErrors(all);
+      return goTo(firstBad);
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/apply/submit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(form),
+      });
+      const body = (await res.json().catch(() => ({}))) as SubmitResult & {
+        errors?: Partial<Record<Section, Errors>>;
+        error?: string;
+      };
+      if (!res.ok) {
+        if (body.errors) {
+          setErrors(body.errors);
+          const bad = SECTIONS.findIndex((s) => body.errors?.[s] && Object.keys(body.errors[s]!).length);
+          if (bad !== -1) goTo(bad);
+        }
+        setSubmitError(body.error ?? "We couldn’t submit your application. Please try again.");
+        return;
+      }
+      setResult(body);
+    } catch {
+      setSubmitError("Network error — check your connection and try again.");
+    } finally {
+      setSubmitting(false);
     }
   }
 
-  if (submitted) {
+  if (result) {
     return (
       <div className="mx-auto max-w-xl rounded-[2rem] bg-white p-10 text-center shadow-soft">
         <span className="mx-auto grid h-20 w-20 place-items-center rounded-full bg-brand-500 text-white shadow-glow">
           <Check className="h-10 w-10" />
         </span>
-        <h2 className="mt-6 font-display text-3xl font-bold text-ink-900">
-          Application received!
-        </h2>
+        <h2 className="mt-6 font-display text-3xl font-bold text-ink-900">Application received!</h2>
         <p className="mt-3 text-slate-600">
-          Thanks{data.firstName ? `, ${data.firstName}` : ""}. We&apos;re
-          reviewing your request for <strong>{formatUSD(amount)}</strong>. Next,
-          you&apos;ll securely verify your bank account and a specialist will
-          reach out to finalize your offer.
+          Thanks, {p.firstName}. We&apos;re reviewing your request for <strong>{formatUSD(loan.amount)}</strong>. A
+          specialist will reach out to finalize your offer.
         </p>
-        <div className="mt-6 rounded-2xl bg-slate-50 p-4 text-sm text-slate-600">
-          Your application ID:{" "}
-          <span className="font-mono font-bold text-ink-900">IL-204815</span>
-        </div>
+        {result.applicationId && (
+          <div className="mt-6 rounded-2xl bg-slate-50 p-4 text-sm text-slate-600">
+            Your application ID:{" "}
+            <span className="font-mono font-bold text-ink-900">{result.applicationId}</span>
+          </div>
+        )}
         <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:justify-center">
-          <Link
-            href="/track-loan"
-            className="rounded-full bg-ink-900 px-6 py-3 font-semibold text-white hover:bg-brand-600"
-          >
+          <Link href="/track-loan" className="rounded-full bg-ink-900 px-6 py-3 font-semibold text-white hover:bg-brand-600">
             Track my loan
           </Link>
           <Link
@@ -116,408 +351,350 @@ export default function ApplyWizard() {
 
   return (
     <div className="grid gap-8 lg:grid-cols-[1fr_340px]">
-      <form
-        onSubmit={next}
-        className="rounded-[2rem] bg-white p-6 shadow-soft sm:p-10"
-      >
+      <form onSubmit={onSubmit} noValidate className="rounded-[2rem] bg-white p-6 shadow-soft sm:p-10">
         {/* Progress */}
         <ol className="mb-10 flex items-center gap-2">
-          {stepLabels.map((label, i) => (
-            <li key={label} className="flex flex-1 items-center gap-2">
+          {SECTIONS.map((s, i) => (
+            <li key={s} className="flex flex-1 items-center gap-2">
               <button
                 type="button"
-                onClick={() => i < step && setStep(i)}
+                onClick={() => i < stepIdx && goTo(i)}
+                disabled={i >= stepIdx}
                 className={`grid h-9 w-9 shrink-0 place-items-center rounded-full text-sm font-bold transition ${
-                  i < step
+                  i < stepIdx
                     ? "bg-brand-500 text-white"
-                    : i === step
+                    : i === stepIdx
                       ? "bg-ink-900 text-white ring-4 ring-brand-100"
                       : "bg-slate-100 text-slate-400"
                 }`}
-                aria-label={`Step ${i + 1}: ${label}`}
+                aria-label={`Step ${i + 1}: ${STEP_LABELS[s]}`}
+                aria-current={i === stepIdx ? "step" : undefined}
               >
-                {i < step ? <Check className="h-4 w-4" /> : i + 1}
+                {i < stepIdx ? <Check className="h-4 w-4" /> : i + 1}
               </button>
-              <span
-                className={`hidden text-sm font-medium sm:block ${i <= step ? "text-ink-900" : "text-slate-400"}`}
-              >
-                {label}
+              <span className={`hidden text-sm font-medium md:block ${i <= stepIdx ? "text-ink-900" : "text-slate-400"}`}>
+                {STEP_LABELS[s]}
               </span>
-              {i < stepLabels.length - 1 && (
-                <span
-                  className={`h-0.5 flex-1 rounded ${i < step ? "bg-brand-500" : "bg-slate-200"}`}
-                />
+              {i < SECTIONS.length - 1 && (
+                <span className={`h-0.5 flex-1 rounded ${i < stepIdx ? "bg-brand-500" : "bg-slate-200"}`} />
               )}
             </li>
           ))}
         </ol>
 
-        {step === 0 && (
+        {/* Step 1: loan */}
+        {section === "loan" && (
           <div className="space-y-8">
+            <StepHeading
+              title="How much would you like to borrow?"
+              sub="You can adjust this later. Checking your rate won’t affect your credit."
+            />
             <div>
-              <h2 className="font-display text-2xl font-bold text-ink-900">
-                How much would you like to borrow?
-              </h2>
-              <p className="mt-1 text-slate-500">
-                You can adjust this later. Checking your rate won&apos;t affect
-                your credit.
-              </p>
-            </div>
-            <div>
-              <p className="font-display text-5xl font-bold text-ink-900">
-                {formatUSD(amount)}
-              </p>
+              <p className="font-display text-5xl font-bold text-ink-900">{formatUSD(loan.amount)}</p>
               <input
                 type="range"
                 className="range mt-6 w-full"
-                min={site.minAmount}
-                max={site.maxAmount}
-                step={500}
-                value={amount}
-                onChange={(e) => setAmount(Number(e.target.value))}
+                min={MIN_AMOUNT}
+                max={MAX_AMOUNT}
+                step={AMOUNT_STEP}
+                value={loan.amount}
+                onChange={(e) => update("loan", "amount", Number(e.target.value))}
                 style={{ ["--fill" as string]: `${fill}%` }}
                 aria-label="Loan amount"
               />
               <div className="mt-2 flex justify-between text-xs text-slate-400">
-                <span>{formatUSD(site.minAmount)}</span>
-                <span>{formatUSD(site.maxAmount)}</span>
+                <span>{formatUSD(MIN_AMOUNT)}</span>
+                <span>{formatUSD(MAX_AMOUNT)}</span>
               </div>
+              {err("loan", "amount") && <p className="mt-1.5 text-sm text-red-600">{err("loan", "amount")}</p>}
             </div>
-            <div>
-              <p className="text-sm font-medium text-slate-700">Term</p>
-              <div className="mt-3 grid grid-cols-5 gap-2">
-                {site.terms.map((t) => (
+
+            <fieldset>
+              <legend className="text-sm font-medium text-slate-700">Repayment term</legend>
+              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {LOAN_TERMS.map((t) => (
                   <button
-                    key={t}
+                    key={t.value}
                     type="button"
-                    onClick={() => setTerm(t)}
-                    className={`rounded-xl py-3 text-sm font-semibold transition ${term === t ? "bg-ink-900 text-white" : "bg-slate-100 text-slate-600 hover:bg-slate-200"}`}
+                    aria-pressed={loan.loanTerm === t.value}
+                    onClick={() => update("loan", "loanTerm", t.value)}
+                    className={`rounded-xl py-3 text-sm font-semibold transition ${
+                      loan.loanTerm === t.value ? "bg-ink-900 text-white" : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                    }`}
                   >
-                    {t} mo
+                    {t.label}
                   </button>
                 ))}
               </div>
-            </div>
-            <div>
-              <p className="text-sm font-medium text-slate-700">
-                What&apos;s it for?
-              </p>
-              <div className="mt-3 flex flex-wrap gap-2">
-                {purposes.map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => setPurpose(p)}
-                    className={`rounded-full border px-4 py-2 text-sm font-medium transition ${purpose === p ? "border-brand-500 bg-brand-50 text-brand-700" : "border-slate-200 text-slate-600 hover:border-slate-300"}`}
-                  >
-                    {p}
-                  </button>
-                ))}
-              </div>
+              {err("loan", "loanTerm") && <p className="mt-1.5 text-sm text-red-600">{err("loan", "loanTerm")}</p>}
+            </fieldset>
+
+            <div className="grid gap-5 sm:grid-cols-2">
+              <SelectInput
+                label="What’s it for?"
+                value={loan.purpose}
+                options={LOAN_PURPOSES}
+                onChange={(v) => update("loan", "purpose", v)}
+                error={err("loan", "purpose")}
+                className={loan.purpose === "other" ? "" : "sm:col-span-2"}
+              />
+              {loan.purpose === "other" && (
+                <TextInput
+                  label="Describe the purpose"
+                  value={loan.otherPurpose}
+                  maxLength={200}
+                  onChange={(v) => update("loan", "otherPurpose", v)}
+                  error={err("loan", "otherPurpose")}
+                />
+              )}
             </div>
           </div>
         )}
 
-        {step === 1 && (
+        {/* Step 2: personal */}
+        {section === "personal" && (
           <div className="space-y-6">
-            <div>
-              <h2 className="font-display text-2xl font-bold text-ink-900">
-                Tell us about yourself
-              </h2>
-              <p className="mt-1 text-slate-500">
-                This helps us verify your identity.
-              </p>
-            </div>
+            <StepHeading title="Tell us about yourself" sub="This helps us verify your identity." />
             <div className="grid gap-5 sm:grid-cols-2">
-              <Field label="First name">
-                <input
-                  required
-                  className={field}
-                  value={data.firstName ?? ""}
-                  onChange={set("firstName")}
-                  autoComplete="given-name"
-                />
-              </Field>
-              <Field label="Last name">
-                <input
-                  required
-                  className={field}
-                  value={data.lastName ?? ""}
-                  onChange={set("lastName")}
-                  autoComplete="family-name"
-                />
-              </Field>
-              <Field label="Email">
-                <input
-                  required
-                  type="email"
-                  className={field}
-                  value={data.email ?? ""}
-                  onChange={set("email")}
-                  autoComplete="email"
-                />
-              </Field>
-              <Field label="Mobile phone">
-                <input
-                  required
-                  type="tel"
-                  className={field}
-                  value={data.phone ?? ""}
-                  onChange={set("phone")}
-                  autoComplete="tel"
-                />
-              </Field>
-              <Field label="Date of birth">
-                <input
-                  required
-                  type="date"
-                  className={field}
-                  value={data.dob ?? ""}
-                  onChange={set("dob")}
-                />
-              </Field>
-              <Field label="SSN (last 4)">
-                <input
-                  required
-                  inputMode="numeric"
-                  pattern="\d{4}"
-                  maxLength={4}
-                  className={field}
-                  value={data.ssn4 ?? ""}
-                  onChange={set("ssn4")}
-                  placeholder="••••"
-                />
-              </Field>
-              <Field label="Street address" className="sm:col-span-2">
-                <input
-                  required
-                  className={field}
-                  value={data.street ?? ""}
-                  onChange={set("street")}
-                  autoComplete="street-address"
-                />
-              </Field>
-              <Field label="City">
-                <input
-                  required
-                  className={field}
-                  value={data.city ?? ""}
-                  onChange={set("city")}
-                />
-              </Field>
-              <div className="grid grid-cols-2 gap-5">
-                <Field label="State">
-                  <input
-                    required
-                    maxLength={2}
-                    className={`${field} uppercase`}
-                    value={data.state ?? ""}
-                    onChange={set("state")}
-                    placeholder="CA"
-                  />
-                </Field>
-                <Field label="ZIP">
-                  <input
-                    required
-                    inputMode="numeric"
-                    pattern="\d{5}"
-                    maxLength={5}
-                    className={field}
-                    value={data.zip ?? ""}
-                    onChange={set("zip")}
-                  />
-                </Field>
+              <TextInput label="First name" autoComplete="given-name" value={p.firstName}
+                onChange={(v) => update("personal", "firstName", v)} error={err("personal", "firstName")} />
+              <TextInput label="Last name" autoComplete="family-name" value={p.lastName}
+                onChange={(v) => update("personal", "lastName", v)} error={err("personal", "lastName")} />
+              <TextInput label="Email" type="email" autoComplete="email" value={p.email}
+                onChange={(v) => update("personal", "email", v.trim())} error={err("personal", "email")} />
+              <TextInput label="Mobile phone" type="tel" inputMode="numeric" autoComplete="tel-national"
+                placeholder="(555) 555-5555" value={formatPhone(p.phone)}
+                onChange={(v) => update("personal", "phone", digits(v, 10))} error={err("personal", "phone")} />
+            </div>
+
+            <fieldset>
+              <legend className="mb-1.5 text-sm font-medium text-slate-700">Date of birth</legend>
+              <div className="grid grid-cols-[2fr_1fr_1.3fr] gap-3">
+                <SelectInput label="Month" value={p.dobMonth} options={MONTHS} placeholder="Month"
+                  onChange={(v) => update("personal", "dobMonth", v)} />
+                <TextInput label="Day" inputMode="numeric" placeholder="DD" autoComplete="bday-day" value={p.dobDay}
+                  onChange={(v) => update("personal", "dobDay", digits(v, 2))} />
+                <TextInput label="Year" inputMode="numeric" placeholder="YYYY" autoComplete="bday-year" value={p.dobYear}
+                  onChange={(v) => update("personal", "dobYear", digits(v, 4))} />
               </div>
+              {err("personal", "dob") && <p className="mt-1.5 text-sm text-red-600">{err("personal", "dob")}</p>}
+            </fieldset>
+
+            <div className="grid gap-5 sm:grid-cols-2">
+              <TextInput label="Social Security number" inputMode="numeric" autoComplete="off" placeholder="XXX-XX-XXXX"
+                value={formatSsn(p.ssn)} onChange={(v) => update("personal", "ssn", digits(v, 9))}
+                error={err("personal", "ssn")} hint="Encrypted and used only to verify your identity." />
+              <div className="grid grid-cols-[1.4fr_1fr] gap-3">
+                <TextInput label="Driver’s license #" autoComplete="off" value={p.dlNumber}
+                  onChange={(v) => update("personal", "dlNumber", v.toUpperCase())} error={err("personal", "dlNumber")} />
+                <SelectInput label="Issuing state" value={p.dlState} options={US_STATES} placeholder="State"
+                  onChange={(v) => update("personal", "dlState", v)} error={err("personal", "dlState")} />
+              </div>
+
+              <TextInput label="Street address" className="sm:col-span-2" autoComplete="address-line1" value={p.streetAddress}
+                onChange={(v) => update("personal", "streetAddress", v)} error={err("personal", "streetAddress")} />
+              <TextInput label="Apt, suite, unit (optional)" className="sm:col-span-2" autoComplete="address-line2"
+                value={p.addressLine2} onChange={(v) => update("personal", "addressLine2", v)} />
+              <TextInput label="City" autoComplete="address-level2" value={p.city}
+                onChange={(v) => update("personal", "city", v)} error={err("personal", "city")} />
+              <div className="grid grid-cols-2 gap-3">
+                <SelectInput label="State" value={p.state} options={US_STATES} placeholder="State"
+                  onChange={(v) => update("personal", "state", v)} error={err("personal", "state")} />
+                <TextInput label="ZIP" inputMode="numeric" autoComplete="postal-code" value={p.zip}
+                  onChange={(v) => update("personal", "zip", digits(v, 5))} error={err("personal", "zip")} />
+              </div>
+
+              <TextInput label="Years at this address" type="number" min={0} max={99} inputMode="numeric"
+                value={numValue(p.yearsAtAddress)} onChange={(v) => update("personal", "yearsAtAddress", numOrNaN(v))}
+                error={err("personal", "yearsAtAddress")} />
+              <SelectInput label="Housing status" value={p.housingStatus} options={HOUSING_STATUSES}
+                onChange={(v) => update("personal", "housingStatus", v)} error={err("personal", "housingStatus")} />
+              <TextInput label="Monthly housing payment ($)" type="number" min={0} inputMode="decimal" placeholder="0"
+                value={numValue(p.monthlyHousingCost)}
+                onChange={(v) => update("personal", "monthlyHousingCost", numOrNaN(v))}
+                error={err("personal", "monthlyHousingCost")} />
             </div>
           </div>
         )}
 
-        {step === 2 && (
+        {/* Step 3: employment */}
+        {section === "employment" && (
           <div className="space-y-6">
-            <div>
-              <h2 className="font-display text-2xl font-bold text-ink-900">
-                Income & employment
-              </h2>
-              <p className="mt-1 text-slate-500">
-                You&apos;ll confirm this with a secure bank connection — no pay
-                stubs needed.
-              </p>
-            </div>
+            <StepHeading title="Income & employment" sub="Tell us how you get paid so we can size your payment." />
             <div className="grid gap-5 sm:grid-cols-2">
-              <Field label="Employment status">
-                <select
-                  required
-                  className={field}
-                  value={data.employment ?? ""}
-                  onChange={set("employment")}
-                >
-                  <option value="" disabled>
-                    Select…
-                  </option>
-                  <option>Full-time</option>
-                  <option>Part-time</option>
-                  <option>Self-employed</option>
-                  <option>Retired</option>
-                  <option>Other</option>
-                </select>
-              </Field>
-              <Field label="Employer / income source">
-                <input
-                  required
-                  className={field}
-                  value={data.employer ?? ""}
-                  onChange={set("employer")}
-                />
-              </Field>
-              <Field label="Monthly take-home pay">
-                <input
-                  required
-                  type="number"
-                  min={0}
-                  className={field}
-                  value={data.income ?? ""}
-                  onChange={set("income")}
-                  placeholder="$"
-                />
-              </Field>
-              <Field label="How often are you paid?">
-                <select
-                  required
-                  className={field}
-                  value={data.payFreq ?? ""}
-                  onChange={set("payFreq")}
-                >
-                  <option value="" disabled>
-                    Select…
-                  </option>
-                  <option>Weekly</option>
-                  <option>Every two weeks</option>
-                  <option>Twice a month</option>
-                  <option>Monthly</option>
-                </select>
-              </Field>
-              <Field label="Housing status">
-                <select
-                  required
-                  className={field}
-                  value={data.housing ?? ""}
-                  onChange={set("housing")}
-                >
-                  <option value="" disabled>
-                    Select…
-                  </option>
-                  <option>Rent</option>
-                  <option>Own</option>
-                  <option>Live with family</option>
-                  <option>Other</option>
-                </select>
-              </Field>
-              <Field label="Monthly housing payment">
-                <input
-                  required
-                  type="number"
-                  min={0}
-                  className={field}
-                  value={data.housingCost ?? ""}
-                  onChange={set("housingCost")}
-                  placeholder="$"
-                />
-              </Field>
+              <SelectInput label="Employment status" className="sm:col-span-2" value={em.employmentStatus}
+                options={EMPLOYMENT_STATUSES} onChange={(v) => update("employment", "employmentStatus", v)}
+                error={err("employment", "employmentStatus")} />
+
+              {hasEmployer && (
+                <>
+                  <TextInput label={em.employmentStatus === "self_employed" ? "Business name" : "Employer name"}
+                    autoComplete="organization" value={em.employerName}
+                    onChange={(v) => update("employment", "employerName", v)} error={err("employment", "employerName")} />
+                  <TextInput label="Job title" autoComplete="organization-title" value={em.jobTitle}
+                    onChange={(v) => update("employment", "jobTitle", v)} error={err("employment", "jobTitle")} />
+                  <TextInput label="Months with this employer" type="number" min={0} max={720} inputMode="numeric"
+                    value={numValue(em.employmentLengthMo)}
+                    onChange={(v) => update("employment", "employmentLengthMo", numOrNaN(v))}
+                    error={err("employment", "employmentLengthMo")} />
+                  <TextInput label="Employer phone" type="tel" inputMode="numeric" placeholder="(555) 555-5555"
+                    value={formatPhone(em.employerPhone)}
+                    onChange={(v) => update("employment", "employerPhone", digits(v, 10))}
+                    error={err("employment", "employerPhone")} />
+                </>
+              )}
+
+              <SelectInput label="Main income source" value={em.incomeSource} options={INCOME_SOURCES}
+                onChange={(v) => update("employment", "incomeSource", v)} error={err("employment", "incomeSource")} />
+              <TextInput label="Monthly take-home pay ($)" inputMode="decimal" placeholder="3500" value={em.netMonthlyIncome}
+                onChange={(v) => update("employment", "netMonthlyIncome", v.replace(/[^\d.]/g, ""))}
+                error={err("employment", "netMonthlyIncome")} />
+              <SelectInput label="How often are you paid?" value={em.payFrequency} options={PAY_FREQUENCIES}
+                onChange={(v) => update("employment", "payFrequency", v)} error={err("employment", "payFrequency")} />
+              <TextInput label="Next pay date" type="date" min={localToday()} value={em.nextPayDate}
+                onChange={(v) => update("employment", "nextPayDate", v)} error={err("employment", "nextPayDate")} />
             </div>
+          </div>
+        )}
+
+        {/* Step 4: banking */}
+        {section === "banking" && (
+          <div className="space-y-6">
+            <StepHeading title="Where should we send your funds?" sub="Approved funds are deposited to this account." />
+            <div className="grid gap-5 sm:grid-cols-2">
+              <TextInput label="Bank name" value={b.bankName} onChange={(v) => update("banking", "bankName", v)}
+                error={err("banking", "bankName")} />
+              <SelectInput label="Account type" value={b.accountType} options={ACCOUNT_TYPES}
+                onChange={(v) => update("banking", "accountType", v)} error={err("banking", "accountType")} />
+              <TextInput label="Routing number" inputMode="numeric" autoComplete="off" value={b.routingNumber}
+                onChange={(v) => update("banking", "routingNumber", digits(v, 9))} error={err("banking", "routingNumber")}
+                hint="9 digits, bottom-left of your checks." />
+              <div className="hidden sm:block" />
+              <TextInput label="Account number" inputMode="numeric" autoComplete="off" value={b.accountNumber}
+                onChange={(v) => update("banking", "accountNumber", digits(v, 17))} error={err("banking", "accountNumber")} />
+              <TextInput label="Confirm account number" inputMode="numeric" autoComplete="off" value={b.confirmAccountNumber}
+                onPaste={(e) => e.preventDefault()}
+                onChange={(v) => update("banking", "confirmAccountNumber", digits(v, 17))}
+                error={err("banking", "confirmAccountNumber")} />
+              <SelectInput label="How long have you had this account?" value={b.accountAge} options={ACCOUNT_AGES}
+                onChange={(v) => update("banking", "accountAge", v)} error={err("banking", "accountAge")} />
+              <SelectInput label="Current balance" value={b.currentBalanceBand} options={BALANCE_BANDS}
+                onChange={(v) => update("banking", "currentBalanceBand", v)} error={err("banking", "currentBalanceBand")} />
+            </div>
+
+            <fieldset>
+              <legend className="text-sm font-medium text-slate-700">Is your pay direct-deposited into this account?</legend>
+              <div className="mt-3 flex gap-2">
+                {[
+                  { v: true, l: "Yes" },
+                  { v: false, l: "No" },
+                ].map(({ v, l }) => (
+                  <button
+                    key={l}
+                    type="button"
+                    aria-pressed={b.directDeposit === v}
+                    onClick={() => update("banking", "directDeposit", v)}
+                    className={`rounded-full border px-6 py-2 text-sm font-medium transition ${
+                      b.directDeposit === v
+                        ? "border-brand-500 bg-brand-50 text-brand-700"
+                        : "border-slate-200 text-slate-600 hover:border-slate-300"
+                    }`}
+                  >
+                    {l}
+                  </button>
+                ))}
+              </div>
+              {err("banking", "directDeposit") && (
+                <p className="mt-1.5 text-sm text-red-600">{err("banking", "directDeposit")}</p>
+              )}
+            </fieldset>
+
             <div className="flex items-start gap-3 rounded-2xl bg-brand-50 p-4 text-sm text-slate-700">
               <Bank className="mt-0.5 h-5 w-5 shrink-0 text-brand-600" />
-              After you submit, you&apos;ll connect your checking account using
-              read-only, encrypted access to verify income instantly.
+              Your bank details are encrypted in transit and at rest, and are only used to deposit funds and set up
+              repayments.
             </div>
           </div>
         )}
 
-        {step === 3 && (
+        {/* Step 5: review & consent */}
+        {section === "consent" && (
           <div className="space-y-6">
-            <div>
-              <h2 className="font-display text-2xl font-bold text-ink-900">
-                Review & submit
-              </h2>
-              <p className="mt-1 text-slate-500">
-                Double-check your details before checking your rate.
-              </p>
-            </div>
+            <StepHeading title="Review & submit" sub="Double-check your details before checking your rate." />
             <dl className="grid gap-4 rounded-2xl border border-slate-200 p-6 text-sm sm:grid-cols-2">
-              {[
-                ["Loan amount", formatUSD(amount)],
-                ["Term", `${term} months`],
-                ["Purpose", purpose],
-                ["Name", `${data.firstName ?? ""} ${data.lastName ?? ""}`],
-                ["Email", data.email],
-                ["Phone", data.phone],
+              {(
                 [
-                  "Address",
-                  [data.street, data.city, data.state?.toUpperCase(), data.zip]
-                    .filter(Boolean)
-                    .join(", "),
-                ],
-                [
-                  "Monthly income",
-                  data.income ? formatUSD(Number(data.income)) : "",
-                ],
-              ].map(([k, v]) => (
+                  ["Loan amount", formatUSD(loan.amount)],
+                  ["Term", labelOf(LOAN_TERMS, loan.loanTerm)],
+                  ["Purpose", loan.purpose === "other" ? loan.otherPurpose : labelOf(LOAN_PURPOSES, loan.purpose)],
+                  ["Name", `${p.firstName} ${p.lastName}`],
+                  ["Email", p.email],
+                  ["Phone", formatPhone(p.phone)],
+                  ["SSN", p.ssn ? `•••-••-${p.ssn.slice(-4)}` : ""],
+                  [
+                    "Address",
+                    [p.streetAddress, p.addressLine2, p.city, p.state, p.zip].filter(Boolean).join(", "),
+                  ],
+                  ["Employment", labelOf(EMPLOYMENT_STATUSES, em.employmentStatus)],
+                  ["Monthly income", em.netMonthlyIncome ? formatUSD(Number(em.netMonthlyIncome)) : ""],
+                  ["Pay frequency", labelOf(PAY_FREQUENCIES, em.payFrequency)],
+                  [
+                    "Deposit account",
+                    b.accountNumber ? `${b.bankName} ${labelOf(ACCOUNT_TYPES, b.accountType)} ••••${b.accountNumber.slice(-4)}` : "",
+                  ],
+                ] as const
+              ).map(([k, v]) => (
                 <div key={k}>
                   <dt className="text-slate-500">{k}</dt>
                   <dd className="font-semibold text-ink-900">{v || "—"}</dd>
                 </div>
               ))}
             </dl>
-            <label className="flex items-start gap-3 text-sm text-slate-600">
-              <input
-                required
-                type="checkbox"
-                className="mt-1 h-4 w-4 accent-brand-500"
-              />
-              <span>
+
+            <div className="space-y-4">
+              <ConsentBox checked={c.esign} onChange={(v) => update("consent", "esign", v)} error={err("consent", "esign")}>
                 I agree to the{" "}
-                <Link
-                  href="/e-sign-consent"
-                  className="font-semibold text-brand-600 underline"
-                >
+                <Link href="/e-sign-consent" target="_blank" className="font-semibold text-brand-600 underline">
                   E-Sign Consent
-                </Link>
-                ,{" "}
-                <Link
-                  href="/terms-of-service"
-                  className="font-semibold text-brand-600 underline"
-                >
+                </Link>{" "}
+                and to receive documents electronically.
+              </ConsentBox>
+              <ConsentBox checked={c.privacy} onChange={(v) => update("consent", "privacy", v)} error={err("consent", "privacy")}>
+                I have read and agree to the{" "}
+                <Link href="/terms-of-service" target="_blank" className="font-semibold text-brand-600 underline">
                   Terms of Service
                 </Link>{" "}
                 and{" "}
-                <Link
-                  href="/privacy-policy"
-                  className="font-semibold text-brand-600 underline"
-                >
+                <Link href="/privacy-policy" target="_blank" className="font-semibold text-brand-600 underline">
                   Privacy Policy
                 </Link>
                 .
-              </span>
-            </label>
-            <label className="flex items-start gap-3 text-sm text-slate-600">
-              <input
-                required
-                type="checkbox"
-                className="mt-1 h-4 w-4 accent-brand-500"
-              />
-              <span>
-                I authorize {site.name} to obtain my credit report via a soft
-                inquiry, which will not affect my credit score.
-              </span>
-            </label>
+              </ConsentBox>
+              <ConsentBox checked={c.creditPull} onChange={(v) => update("consent", "creditPull", v)} error={err("consent", "creditPull")}>
+                I authorize {site.name} to obtain my credit report via a soft inquiry, which will not affect my credit
+                score.
+              </ConsentBox>
+              <ConsentBox checked={c.tcpa} onChange={(v) => update("consent", "tcpa", v)}>
+                (Optional) I agree that {site.name} may contact me by call or text, including automated messages, at
+                the number provided. Consent is not a condition of the loan.
+              </ConsentBox>
+            </div>
           </div>
         )}
 
+        {submitError && (
+          <p role="alert" className="mt-6 rounded-xl bg-red-50 p-4 text-sm text-red-700">
+            {submitError}
+          </p>
+        )}
+
         <div className="mt-10 flex items-center justify-between gap-4 border-t border-slate-100 pt-6">
-          {step > 0 ? (
+          {stepIdx > 0 ? (
             <button
               type="button"
-              onClick={() => setStep(step - 1)}
-              className="rounded-full px-5 py-3 font-semibold text-slate-600 hover:bg-slate-100"
+              onClick={() => goTo(stepIdx - 1)}
+              disabled={submitting}
+              className="rounded-full px-5 py-3 font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-50"
             >
               Back
             </button>
@@ -526,9 +703,10 @@ export default function ApplyWizard() {
           )}
           <button
             type="submit"
-            className="group inline-flex items-center gap-2 rounded-full bg-brand-500 px-8 py-3.5 font-semibold text-white shadow-glow transition hover:bg-brand-600"
+            disabled={submitting}
+            className="group inline-flex items-center gap-2 rounded-full bg-brand-500 px-8 py-3.5 font-semibold text-white shadow-glow transition hover:bg-brand-600 disabled:cursor-wait disabled:opacity-70"
           >
-            {step === stepLabels.length - 1 ? "Check my rate" : "Continue"}
+            {submitting ? "Submitting…" : isLast ? "Check my rate" : "Continue"}
             <ArrowRight className="h-5 w-5 transition-transform group-hover:translate-x-1" />
           </button>
         </div>
@@ -544,20 +722,18 @@ export default function ApplyWizard() {
           <dl className="mt-5 space-y-2 border-t border-white/10 pt-5 text-sm">
             <div className="flex justify-between">
               <dt className="text-slate-400">Amount</dt>
-              <dd className="font-semibold">{formatUSD(amount)}</dd>
+              <dd className="font-semibold">{formatUSD(loan.amount)}</dd>
             </div>
             <div className="flex justify-between">
               <dt className="text-slate-400">Term</dt>
-              <dd className="font-semibold">{term} months</dd>
+              <dd className="font-semibold">{loan.loanTerm} months</dd>
             </div>
             <div className="flex justify-between">
               <dt className="text-slate-400">Example APR</dt>
-              <dd className="font-semibold">10%</dd>
+              <dd className="font-semibold">{site.minApr}%</dd>
             </div>
           </dl>
-          <p className="mt-4 text-xs text-slate-500">
-            Estimate only. Your actual rate is shown after review.
-          </p>
+          <p className="mt-4 text-xs text-slate-500">Estimate only. Your actual rate is shown after review.</p>
         </div>
         <div className="space-y-4 rounded-3xl border border-slate-200 bg-white p-6 text-sm">
           {[

@@ -29,6 +29,6 @@
     ".next/types/**/*.ts",
     ".next/dev/types/**/*.ts",
     "**/*.mts"
-, "../ApplyWizard.tsx", "../LegalPage.tsx"  ],
+, "src/components/ApplyWizard.tsx", "src/components/LegalPage.tsx"  ],
   "exclude": ["node_modules"]
 }
